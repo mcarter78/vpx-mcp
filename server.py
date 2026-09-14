@@ -13,6 +13,7 @@ VPX_EXE = r"C:\VirtualPinball\VisualPinball\VPinballX_GL.exe"
 TABLES_DIR = r"C:\VirtualPinball\VisualPinball\tables"
 
 _open_files: dict[str, VPXFile] = {}
+_reference_files: dict[str, VPXFile] = {}
 
 
 def _resolve(path: str) -> str:
@@ -24,10 +25,21 @@ def _resolve(path: str) -> str:
     return path
 
 
-def _get(path: str) -> VPXFile:
+def _get(path: str) -> tuple[VPXFile, str]:
     resolved = _resolve(path)
     if resolved not in _open_files:
         _open_files[resolved] = VPXFile(resolved)
+    return _open_files[resolved], resolved
+
+
+def _get_reference(path: str) -> VPXFile:
+    """Open a VPX file read-only for use as a component source (never saved).
+    Kept separate from _open_files so it's never mistaken for an editing target.
+    """
+    resolved = _resolve(path)
+    if resolved not in _reference_files:
+        _reference_files[resolved] = VPXFile(resolved)
+    return _reference_files[resolved]
 
 
 def _resolve_item(vpx: VPXFile, item: str) -> int:
@@ -43,7 +55,6 @@ def _resolve_item(vpx: VPXFile, item: str) -> int:
         detail = ', '.join(f"{m['name']} (idx {m['index']})" for m in matches)
         raise ValueError(f"Multiple items named '{item}': {detail}. Use the index instead.")
     return matches[0]['index']
-    return _open_files[resolved], resolved
 
 
 # ── Overview ────────────────────────────────────────────────────────────────
@@ -172,10 +183,11 @@ def rename_item(path: str, item_index: int, new_name: str) -> str:
 
 
 @mcp.tool()
-def duplicate_item(path: str, item_index: int, new_name: str) -> str:
-    """Clone an item with a new name. Returns new item index."""
+def duplicate_item(path: str, item_index: int, new_name: str, dx: float = 0.0, dy: float = 0.0) -> str:
+    """Clone an item with a new name, optionally offset by (dx, dy) so the
+    copy doesn't land exactly on top of the original. Returns new item index."""
     vpx, _ = _get(path)
-    new_idx = vpx.duplicate_item(item_index, new_name)
+    new_idx = vpx.duplicate_item(item_index, new_name, dx=dx, dy=dy)
     return f"Item {item_index} duplicated as '{new_name}' at index {new_idx}. Call save_vpx."
 
 
@@ -204,6 +216,16 @@ def set_item_locked(path: str, item_index: int, locked: bool) -> str:
     vpx, _ = _get(path)
     vpx.set_item_locked(item_index, locked)
     return f"Item {item_index} {'locked' if locked else 'unlocked'}. Call save_vpx."
+
+
+@mcp.tool()
+def translate_item(path: str, item_index: int, dx: float, dy: float) -> str:
+    """Shift an item's on-table position by (dx, dy). Moves its flat position
+    tag (Light/Kicker/Bumper/Gate/Spinner/Target) and/or every point in its
+    drag-point shape (Wall/Trigger), whichever apply to that item type."""
+    vpx, _ = _get(path)
+    vpx.translate_item(item_index, dx, dy)
+    return f"Item {item_index} moved by ({dx}, {dy}). Call save_vpx."
 
 
 # ── Layers ───────────────────────────────────────────────────────────────────
@@ -259,25 +281,36 @@ def move_items_to_layer(
 
 @mcp.tool()
 def create_layer(path: str, name: str, item_indices: str = '') -> str:
-    """Create a named layer by assigning items to it.
-    VPX has no central layer registry — a layer exists when items reference it.
+    """Create a named layer: registers a PartGroup item for it (required for
+    the layer to behave correctly in 10.8+ — see VPX_FILE_FORMAT_NOTES.md)
+    and optionally assigns items to it.
     item_indices: optional comma-separated list of item indices to assign.
-    If no indices given, the layer is 'reserved' in name only; assign items with
-    set_item_layer or move_items_to_layer to make it appear in the VPX editor.
     """
     vpx, _ = _get(path)
     existing = vpx.list_layers()
-    if name in existing:
-        return f"Layer '{name}' already exists ({existing[name]} items)."
+    already_registered = name in vpx.list_part_groups()
+    vpx.ensure_part_group(name)
     if item_indices.strip():
         indices = [int(x.strip()) for x in item_indices.split(',') if x.strip()]
         count = vpx.move_items_to_layer(name, indices)
-        return f"Layer '{name}' created with {count} items. Call save_vpx."
+        return f"Layer '{name}' registered with {count} items assigned. Call save_vpx."
+    if name in existing:
+        return f"Layer '{name}' already had {existing[name]} items; registered its PartGroup. Call save_vpx."
+    if already_registered:
+        return f"Layer '{name}' already exists."
     return (
-        f"Layer name '{name}' is available. "
-        "Use move_items_to_layer or set_item_layer to populate it — "
-        "VPX layers appear in the editor once at least one item references them."
+        f"Layer '{name}' registered (empty). "
+        "Use move_items_to_layer or set_item_layer to assign items to it. Call save_vpx."
     )
+
+
+@mcp.tool()
+def list_part_groups(path: str) -> str:
+    """List registered layer names (PartGroup items). A layer returned by
+    list_layers() but missing here has items on it with no backing registry
+    entry — see VPX_FILE_FORMAT_NOTES.md."""
+    vpx, _ = _get(path)
+    return '\n'.join(vpx.list_part_groups()) or '(no PartGroup items)'
 
 
 @mcp.tool()
@@ -317,7 +350,7 @@ def create_light(
     blink_pattern: str = '10',
     blink_interval: int = 125,
     intensity: float = 1.0,
-    color: int = 0xFFFF00,
+    color: int = 0x00FFFF,  # yellow — see color encoding note below
     color2: int = 0xFFFFFF,
     is_bulb: bool = False,
     surface: str = '',
@@ -327,6 +360,11 @@ def create_light(
     """Add a new Light item to a VPX file.
     collection: if given, add to collection (creates collection if needed).
     layer: if given, assign to this layer (LANR tag).
+    color/color2: VPX stores colors as a Windows COLORREF — red in the LOW
+    byte, blue in the HIGH byte, the REVERSE of conventional '0xRRGGBB' hex.
+    0xFF0000 is BLUE here, not red. Build values via vpx_file.rgb(r, g, b)
+    (or vpx_file.light_color('Red'/'White'/...) for a Stern-manual color
+    name) rather than writing a hex literal directly.
     """
     vpx, _ = _get(path)
     idx = vpx.add_light(
@@ -378,6 +416,126 @@ def create_lights_bulk(path: str, lights_json: str, collection: str = '') -> str
         created.append(f"  {idx:4d}  {name}")
 
     return f"Created {len(created)} lights:\n" + '\n'.join(created) + '\nCall save_vpx to persist.'
+
+
+# ── Reference tables & component cloning ──────────────────────────────────────
+#
+# Most item types (Wall, Trigger, Kicker, Bumper, Gate, Spinner, Target, ...)
+# have BIFF property sets that are impractical to author from scratch — some
+# flags are undocumented small-int enums, and Wall/Trigger shapes live in a
+# nested drag-point polygon (see vpx_file.py's point-list helpers). The
+# reliable way to populate these is to clone real, working items out of a
+# reference table and reposition/rename them, rather than hand-building them.
+#
+# Convention note: drop targets are NOT built from Target/HitTarget items —
+# they're a pair of Wall items (e.g. 'sw29'/'sw29a') sharing a physics
+# material (MAPH='zCol_DropTarget'). Layers named 'VLM*' in a reference table
+# are Blender/VPX-lightmapper bake output, not gameplay elements — excluded
+# by default when browsing for cloneable components.
+
+@mcp.tool()
+def list_reference_items(
+    source_path: str,
+    type_filter: str = '',
+    layer_filter: str = '',
+    name_pattern: str = '',
+    exclude_vlm: bool = True,
+) -> str:
+    """List items in another VPX file to use as cloneable components
+    (opened read-only — never modified or saved).
+    exclude_vlm: skip items on any layer starting with 'VLM' (Blender/
+                 lightmapper bake output), which is almost always what you want.
+    """
+    vpx = _get_reference(source_path)
+    items = vpx.list_items(
+        type_filter=type_filter or None,
+        layer_filter=layer_filter or None,
+        name_pattern=name_pattern or None,
+    )
+    if exclude_vlm:
+        items = [it for it in items if not (it['layer'] or '').upper().startswith('VLM')]
+    lines = [f"{'Idx':>4}  {'Type':<14}  {'Layer':<20}  Name"]
+    lines.append('-' * 70)
+    for it in items:
+        layer = it['layer'] or ''
+        lines.append(f"{it['index']:4d}  {it['type_name']:<14}  {layer:<20}  {it['name']}")
+    lines.append(f"\n{len(items)} items")
+    return '\n'.join(lines)
+
+
+@mcp.tool()
+def import_item(
+    dest_path: str,
+    source_path: str,
+    source_item: str,
+    new_name: str = '',
+    dx: float = 0.0,
+    dy: float = 0.0,
+    layer: str = '',
+    collection: str = '',
+) -> str:
+    """Clone one item from a reference VPX file into the currently-edited
+    table, optionally renaming, repositioning (dx, dy), and moving to a
+    layer/collection. source_item: item name or index in the source file.
+    """
+    dest, _ = _get(dest_path)
+    source = _get_reference(source_path)
+    src_idx = _resolve_item(source, source_item)
+    new_idx = dest.import_item(
+        source, src_idx,
+        new_name=new_name or None, dx=dx, dy=dy, layer=layer or None,
+    )
+    result = f"Imported item {src_idx} from '{source_path}' as index {new_idx}."
+    if collection:
+        colls = dest.list_collections()
+        coll_idx = next((c['index'] for c in colls if c['name'] == collection), None)
+        if coll_idx is None:
+            coll_idx = dest.add_collection(collection, [new_idx])
+            result += f" Created collection '{collection}'."
+        else:
+            dest.add_to_collection(coll_idx, new_idx)
+            result += f" Added to '{collection}'."
+    return result + ' Call save_vpx to persist.'
+
+
+@mcp.tool()
+def import_items(
+    dest_path: str,
+    source_path: str,
+    source_items: str,
+    dx: float = 0.0,
+    dy: float = 0.0,
+    name_find: str = '',
+    name_replace: str = '',
+    layer: str = '',
+    collection: str = '',
+) -> str:
+    """Clone multiple items from a reference VPX file at once, sharing one
+    (dx, dy) offset and an optional substring rename — e.g. a drop-target
+    pair 'sw29'/'sw29a' with name_find='29', name_replace='12' becomes
+    'sw12'/'sw12a'. source_items: comma-separated item names or indices.
+    """
+    dest, _ = _get(dest_path)
+    source = _get_reference(source_path)
+    src_indices = [_resolve_item(source, s.strip()) for s in source_items.split(',') if s.strip()]
+    new_indices = dest.import_items(
+        source, src_indices, dx=dx, dy=dy,
+        name_find=name_find, name_replace=name_replace, layer=layer or None,
+    )
+    lines = []
+    for old_idx, new_idx in zip(src_indices, new_indices):
+        name = dest._item_name(dest._item_biff(dest.items[new_idx]))
+        lines.append(f"  {old_idx} -> {new_idx}  {name}")
+        if collection:
+            colls = dest.list_collections()
+            coll_idx = next((c['index'] for c in colls if c['name'] == collection), None)
+            if coll_idx is None:
+                coll_idx = dest.add_collection(collection, [])
+            dest.add_to_collection(coll_idx, new_idx)
+    result = f"Imported {len(new_indices)} items from '{source_path}':\n" + '\n'.join(lines)
+    if collection:
+        result += f"\nAll added to collection '{collection}'."
+    return result + '\nCall save_vpx to persist.'
 
 
 # ── Collections ──────────────────────────────────────────────────────────────

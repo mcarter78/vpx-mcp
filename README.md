@@ -48,6 +48,13 @@ Visual Pinball X (`.vpx`) files are **OLE compound files** (structured storage d
 1. **Structured Storage Parsing**: Uses [`olefile`](https://github.com/decalage2/olefile) to read the internal file structure and `win32com.client` / `pythoncom` (via `pywin32`) to write and commit structured storage streams.
 2. **BIFF Serializer (`biff_io.py`)**: VPX elements are serialized in a Binary Interchange File Format (BIFF), consisting of Tag-Length-Value (TLV) records. This component handles low-level reading and writing of integers, floats, booleans, strings, and wide strings.
 3. **Cryptographic MAC Hashing**: Visual Pinball checks a custom MD2 hash ("MAC") of the table's streams to prevent corruption/tampering. `vpx_file.py` computes this hash using the Windows CryptoAPI (`win32crypt`) during saves to ensure the resulting table is recognized as valid by Visual Pinball.
+4. **Point lists**: every item in a VPX 10.8.1 file (not just polygon shapes) ends with a trailing "point list" after its own flat properties — a `Light`/`Kicker`/`Bumper`/`Gate`/`Spinner` carries one or more (largely vestigial) points, a `Wall`/`Trigger` carries the points that actually define its outline, and a `Target` has none (it uses `VPOS`/`VSIZ`/`ROTZ` instead). `vpx_file.py`'s `_split_points`/`_build_point_tail` parse and re-serialize this so edits never truncate it off.
+
+### A note on item creation strategy
+
+Several item types (`Wall`, `Trigger`, `Kicker`, `Bumper`, `Gate`, `Spinner`, ...) have BIFF property sets with undocumented small-int enum flags and, for `Wall`/`Trigger`, an arbitrary drag-point polygon — not practical to author correctly from scratch. Rather than guess at those encodings, this server's primary way to populate non-`Light` items is to **clone real, working items out of a reference table** (`list_reference_items` / `import_item` / `import_items`) and reposition/rename them, reusing verified geometry and physics materials instead of re-deriving them.
+
+This also documents a convention worth knowing if you're using a Stern-style table as a reference: **drop targets are not built from `Target`/`HitTarget` items** — they're a pair of `Wall` items (e.g. `sw29`/`sw29a`) sharing a physics material (`MAPH='zCol_DropTarget'`), each with its own small polygon. Layers named `VLM*` in a reference table are Blender/VPX-Light-Mapper bake output, not gameplay elements, and are excluded by default when browsing for cloneable components.
 
 ---
 
@@ -66,8 +73,11 @@ Because VPX uses OLE Structured Storage and computes file integrity hashes using
 ### Setup Environment
 Install dependencies:
 ```powershell
-pip install olefile pywin32 mcp fastmcp
+pip install olefile pywin32 "mcp<2"
 ```
+> `mcp` 2.x renamed `FastMCP` to `MCPServer` and changed the import path this
+> server relies on (`from mcp.server.fastmcp import FastMCP`) — pin `mcp<2`
+> or `server.py` will fail to import.
 
 Ensure your VPX executable and tables folder are correctly path-mapped in [server.py](file:///n:/dev/vpx-mcp/server.py#L12-L13):
 ```python
@@ -111,18 +121,25 @@ The server registers the following tools under the `vpx` namespace:
 - `set_item_property(path, item_index, tag, value, value_type)`: Modify a specific BIFF tag on an item.
 - `bulk_set_property(path, tag, value, value_type, type_filter, name_pattern, layer_filter)`: Apply property change to filtered items.
 - `rename_item(path, item_index, new_name)`: Change an item's editor name.
-- `duplicate_item(path, item_index, new_name)`: Clone an item.
+- `duplicate_item(path, item_index, new_name, dx, dy)`: Clone an item, optionally offset by (dx, dy).
 - `delete_item(path, item_index)`: Remove an item and update collection references.
 - `set_item_visible(path, item_index, visible)`: Show/hide an item.
 - `set_item_locked(path, item_index, locked)`: Lock/unlock an item in the editor view.
+- `translate_item(path, item_index, dx, dy)`: Shift an item's on-table position (moves its flat position tag and/or its drag-point shape, whichever apply).
 
 ### Layer Control
 - `list_layers(path)`: List all layers and active item counts.
 - `set_item_layer(path, item_index, layer_name)`: Move an item to a layer.
 - `move_items_to_layer(path, layer_name, item_indices, type_filter, name_pattern, from_layer)`: Bulk move items to a layer.
-- `create_layer(path, name, item_indices)`: Define a new editor layer.
+- `create_layer(path, name, item_indices)`: Define a new editor layer (registers its PartGroup item — required for the layer to behave correctly, see docs/VPX_FILE_FORMAT_NOTES.md).
 - `delete_layer(path, name)`: Delete a layer (items are moved to the default/unlayered state).
 - `rename_layer(path, old_name, new_name)`: Rename a layer.
+- `list_part_groups(path)`: List registered layer names (PartGroup items) — a layer in `list_layers` but missing here has items with no backing registry entry.
+
+### Reference Tables & Component Cloning
+- `list_reference_items(source_path, type_filter, layer_filter, name_pattern, exclude_vlm)`: Browse items in another `.vpx` file (opened read-only, never saved) to find cloneable components. `exclude_vlm` (default true) skips Blender/lightmapper bake layers.
+- `import_item(dest_path, source_path, source_item, new_name, dx, dy, layer, collection)`: Clone one item from a reference table into the currently-edited table, with optional rename/reposition/re-layer.
+- `import_items(dest_path, source_path, source_items, dx, dy, name_find, name_replace, layer, collection)`: Clone several items at once (e.g. a drop-target wall pair) with one shared offset and a substring rename.
 
 ### Collections & Groups
 - `list_collections(path)`: List collections and their member indices.
@@ -157,7 +174,12 @@ vpx-mcp/
 │
 ├── biff_io.py        # Stream-based Reader/Writer for BIFF (Binary Interchange File Format)
 ├── vpx_file.py       # Core VPXFile class handling OLE containers, MAC generation, and element helpers
-└── server.py         # FastMCP Server exposing functions as standard tool endpoints
+├── server.py         # FastMCP Server exposing functions as standard tool endpoints
+└── docs/
+    ├── VPX_FILE_FORMAT_NOTES.md  # Reverse-engineered format details: GameData count caching,
+    │                             # the real MAC algorithm, point-list/shape semantics per item
+    │                             # type, TriggerShape enum, naming convention
+    └── BLUEPRINT_WORKFLOW.md     # How to populate a blank table from a Stern service manual
 ```
 
 ---
